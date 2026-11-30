@@ -1,0 +1,1559 @@
+//! Runtime [`EngineCallbacks`] implementation backed by the FFI bridge.
+//!
+//! This module is runtime plumbing: it adapts script-engine callbacks to host
+//! FFI services for input, file access, magic paths, and volume changes.
+
+use asb_interpreter::lua_engine::{EmoteLayerCommand, EngineCallbacks};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+
+use super::magic_path;
+use crate::ffi;
+
+fn is_save_resource(path: &str, savepath: &str) -> bool {
+    let mut parts = path.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".");
+    savepath.split('/').all(|expected| parts.next().is_some_and(|part| part.eq_ignore_ascii_case(expected)))
+        && parts.next().is_some()
+}
+
+pub(super) fn script_resource_exists(path: &str, savepath: &str, mut exists: impl FnMut(&str) -> bool) -> bool {
+    // A script may gate a texture load on the original filename. Keep exact
+    // matches first and share the renderer's native replacements for that name.
+    exists(path) || (crate::native_texture::file_image_reference(path)
+        && !is_save_resource(path, savepath)
+        && crate::native_texture::replacement_paths(path).any(|candidate| exists(&candidate)))
+}
+
+pub(super) type LayerInfoTable =
+    std::sync::Arc<std::sync::Mutex<super::layer_info::LayerQueryState>>;
+
+/// Engine callbacks that use the FFI bridge for all file access.
+pub(super) struct FfiCallbacks {
+    pub input: std::sync::Arc<std::sync::Mutex<InputSnapshot>>,
+    pub magic_paths: std::sync::Arc<magic_path::MagicPathTable>,
+    pub layer_info: LayerInfoTable,
+    pub png_comments: super::png_comments::SharedComments,
+    pub savepath: String,
+    pub volumes: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, f32>>>,
+    pub debug_skip_active: Arc<AtomicBool>,
+    pub script_status: Arc<AtomicU8>,
+    pub script_status_request: Arc<AtomicU16>,
+    pub emote: super::emote::SharedEmoteState,
+}
+
+/// overrideKey 状态位集合（docs/lua/engine/overrideKey.txt）。
+pub(super) const OVERRIDE_IS_PUSH: u32 = 2;
+pub(super) const OVERRIDE_IS_DOWN: u32 = 4;
+pub(super) const OVERRIDE_IS_DOWN_EDGE: u32 = 8;
+pub(super) const OVERRIDE_IS_UP_EDGE: u32 = 16;
+pub(super) const OVERRIDE_IS_DECIDE: u32 = 32;
+
+/// isPush 的按键重复阈值：按下 0.5s 后转为持续 true（docs/lua/engine/isPush.txt）。
+const PUSH_REPEAT_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 本帧冻结后的有效输入。overrideKey 在 onEnterFrame 里改写 raw bits，
+/// 指针 / setonpush / keyconfig 只读这份视图，不再各自解释 clicked、
+/// keys_down_edge 或 scripted_down_edge。
+#[derive(Clone, Debug, Default)]
+pub(super) struct EffectiveInputFrame {
+    pub keys: BTreeMap<u32, u32>,
+    pub mouse_x: i32,
+    pub mouse_y: i32,
+}
+
+impl EffectiveInputFrame {
+    pub(super) fn bits(&self, key: u32) -> u32 {
+        self.keys.get(&key).copied().unwrap_or(0)
+    }
+
+    pub(super) fn has(&self, key: u32, bit: u32) -> bool {
+        self.bits(key) & bit != 0
+    }
+}
+
+/// 触摸阶段（art3m1s_runtime_feed_touch 的 phase 参数）。
+pub(super) const TOUCH_PHASE_DOWN: u8 = 0;
+pub(super) const TOUCH_PHASE_MOVE: u8 = 1;
+pub(super) const TOUCH_PHASE_UP: u8 = 2;
+
+/// 单个触摸点的当前状态：位置 + 最近一次阶段。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TouchPoint {
+    pub x: i32,
+    pub y: i32,
+    pub phase: u8,
+    /// 触摸开始（down）时的起点，供 flick 位移阈值判定。
+    pub start_x: i32,
+    pub start_y: i32,
+}
+
+/// 触摸控制态：多点上限 / 长按开关 / flick 阈值（setUseMultiTouch /
+/// setUseTouchHold / setFlickSensitivity）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TouchControl {
+    /// 多点触控上限：None = 无限（setUseMultiTouch(-1)）。
+    pub multi_touch_limit: Option<u32>,
+    /// 长按是否启用（setUseTouchHold）。缺省启用。
+    pub touch_hold_enabled: bool,
+    /// flick 位移阈值（像素）：None = 禁用滑动（setFlickSensitivity(-1)）。
+    pub flick_sensitivity: Option<f64>,
+}
+
+impl Default for TouchControl {
+    fn default() -> Self {
+        Self {
+            multi_touch_limit: None,
+            touch_hold_enabled: true,
+            flick_sensitivity: None,
+        }
+    }
+}
+
+/// Minimal input state snapshot mirrored from the host event loop.
+#[derive(Default)]
+pub(super) struct InputSnapshot {
+    pub mouse_x: i32,
+    pub mouse_y: i32,
+    pub clicked: bool,
+    pub mouse_buttons_down: std::collections::HashSet<u32>,
+    pub mouse_buttons_down_edge: std::collections::HashSet<u32>,
+    pub mouse_buttons_up_edge: std::collections::HashSet<u32>,
+    pub keys_down: std::collections::HashSet<u32>,
+    pub keys_down_edge: std::collections::HashSet<u32>,
+    pub keys_up_edge: std::collections::HashSet<u32>,
+    /// 帧作用域按键覆盖：键 → 状态位集合（见 OVERRIDE_* 常量）。
+    /// 位集合 0 = 该键所有查询强制为 false（点击无效化）。
+    pub key_overrides: HashMap<u32, u32>,
+    /// `e:overrideKey{status=...}` 省略 key 时的全键覆盖位集合。
+    pub override_all_keys: Option<u32>,
+    /// 每键按下时刻，isPush 的 0.5s 重复触发语义依赖它。
+    /// 由宿主每帧经 [`note_frame_for_push`](Self::note_frame_for_push) 维护。
+    pub keys_pressed_at: HashMap<u32, std::time::Instant>,
+    /// 当前活跃触摸点：唯一 id → 位置/阶段。宿主经 feed_touch 维护，
+    /// getTouchCount / getTouchPoint 从这里读真实数据。
+    pub touches: HashMap<u32, TouchPoint>,
+    /// 触摸控制态（多点上限 / 长按 / flick 阈值）。
+    pub touch_control: TouchControl,
+    /// 本帧检测到的 flick 位移向量（up 时按阈值判定后置入），供脚本查询/清帧。
+    pub flick_edge: Option<(i32, i32)>,
+}
+
+impl InputSnapshot {
+    /// Clear all physical input state when starting a new engine session.
+    /// Unlike `clear_edges`, this also releases held keys/buttons/touches and
+    /// their repeat timers so a reset cannot resurrect the previous session's
+    /// control-skip or drag state.
+    pub fn reset_all(&mut self) {
+        self.mouse_buttons_down.clear();
+        self.keys_down.clear();
+        self.keys_pressed_at.clear();
+        self.touches.clear();
+        self.touch_control = TouchControl::default();
+        self.clear_edges();
+    }
+
+    pub fn clear_edges(&mut self) {
+        self.clicked = false;
+        self.mouse_buttons_down_edge.clear();
+        self.mouse_buttons_up_edge.clear();
+        self.keys_down_edge.clear();
+        self.keys_up_edge.clear();
+        self.key_overrides.clear();
+        self.override_all_keys = None;
+        // flick 是本帧边沿事件，帧末清除。已松开（up 阶段）的触摸点也在此移除，
+        // 使 getTouchCount 只反映当前仍按住的手指。
+        self.flick_edge = None;
+        self.touches.retain(|_, t| t.phase != TOUCH_PHASE_UP);
+    }
+
+    /// 宿主投喂一次触摸事件。`phase`：0=down / 1=move / 2=up。
+    ///
+    /// - down：受 setUseMultiTouch 上限约束，超出上限的新手指被忽略（不入表）。
+    /// - move：更新位置，保留 down 时记录的起点。
+    /// - up：先按 flick 阈值判定滑动（位移超过 setFlickSensitivity 则置 flick_edge），
+    ///   触摸点标记为 up，帧末由 [`clear_edges`](Self::clear_edges) 移除。
+    pub fn feed_touch(&mut self, id: u32, phase: u8, x: i32, y: i32) {
+        match phase {
+            TOUCH_PHASE_DOWN => {
+                // 已在表内的同 id（宿主重复 down）视为位置更新，不占新配额。
+                if !self.touches.contains_key(&id) {
+                    if let Some(limit) = self.touch_control.multi_touch_limit {
+                        if self.touches.len() as u32 >= limit {
+                            // 达到多点上限：忽略这根新手指。
+                            return;
+                        }
+                    }
+                }
+                self.touches.insert(
+                    id,
+                    TouchPoint {
+                        x,
+                        y,
+                        phase: TOUCH_PHASE_DOWN,
+                        start_x: x,
+                        start_y: y,
+                    },
+                );
+            }
+            TOUCH_PHASE_MOVE => {
+                if let Some(point) = self.touches.get_mut(&id) {
+                    point.x = x;
+                    point.y = y;
+                    point.phase = TOUCH_PHASE_MOVE;
+                }
+            }
+            TOUCH_PHASE_UP => {
+                if let Some(point) = self.touches.get_mut(&id) {
+                    point.x = x;
+                    point.y = y;
+                    point.phase = TOUCH_PHASE_UP;
+                    // flick 判定：move→up 的总位移超过灵敏度阈值即视为滑动。
+                    if let Some(threshold) = self.touch_control.flick_sensitivity {
+                        let dx = x - point.start_x;
+                        let dy = y - point.start_y;
+                        let dist = ((dx * dx + dy * dy) as f64).sqrt();
+                        if dist >= threshold {
+                            self.flick_edge = Some((dx, dy));
+                        }
+                    }
+                }
+            }
+            // 未知阶段：忽略（协议只定义 0/1/2）。
+            _ => {}
+        }
+    }
+
+    /// getTouchCount：当前活跃触摸点数量（不含本帧已松开待清除的？—— up 点在
+    /// 帧末才清，本帧内仍计入，与 getTouchPoint 的可枚举集合保持一致）。
+    pub(super) fn touch_count(&self) -> u32 {
+        self.touches.len() as u32
+    }
+
+    /// getTouchPoint(index)：按 id 升序取第 `index`（0 基）个触摸点的坐标。
+    ///
+    /// 解释器绑定用序号索引取位置（旧规范形态）；这里按 id 排序保证枚举稳定。
+    /// 越界返回 (0, 0)。
+    pub(super) fn touch_point(&self, index: u32) -> (i32, i32) {
+        let mut ids: Vec<&u32> = self.touches.keys().collect();
+        ids.sort_unstable();
+        ids.get(index as usize)
+            .and_then(|id| self.touches.get(id))
+            .map(|p| (p.x, p.y))
+            .unwrap_or((0, 0))
+    }
+
+    /// getTouchPoint() 无参表形态：返回全部触摸点 (id, x, y)，按 id 升序。
+    /// 文档要求以「触摸唯一标识符」为键返回 {[id]={x,y}}，故这里带上真实 id。
+    pub(super) fn touch_points(&self) -> Vec<(u32, i32, i32)> {
+        let mut ids: Vec<u32> = self.touches.keys().copied().collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .filter_map(|id| self.touches.get(&id).map(|p| (id, p.x, p.y)))
+            .collect()
+    }
+
+    /// 每帧记录新按下按键的时间戳，并清理已松开的键（isPush 数据源）。
+    pub fn note_frame_for_push(&mut self, now: std::time::Instant) {
+        for key in &self.keys_down_edge {
+            self.keys_pressed_at.entry(*key).or_insert(now);
+        }
+        let down = self.keys_down.clone();
+        self.keys_pressed_at.retain(|key, _| down.contains(key));
+    }
+
+    /// 单键覆盖优先于全键覆盖。
+    fn override_mask(&self, vk: u32) -> Option<u32> {
+        self.key_overrides
+            .get(&vk)
+            .copied()
+            .or(self.override_all_keys)
+    }
+
+    fn candidate_keys(&self) -> BTreeSet<u32> {
+        let mut keys = BTreeSet::new();
+        keys.extend(self.keys_down.iter().copied());
+        keys.extend(self.keys_down_edge.iter().copied());
+        keys.extend(self.keys_up_edge.iter().copied());
+        keys.extend(self.mouse_buttons_down.iter().copied());
+        keys.extend(self.mouse_buttons_down_edge.iter().copied());
+        keys.extend(self.mouse_buttons_up_edge.iter().copied());
+        keys.extend(self.key_overrides.keys().copied());
+        if self.clicked {
+            keys.insert(1);
+        }
+        keys
+    }
+
+    fn raw_down(&self, vk: u32) -> bool {
+        self.keys_down.contains(&vk) || (vk == 1 && self.mouse_buttons_down.contains(&1))
+    }
+
+    fn raw_down_edge(&self, vk: u32) -> bool {
+        self.keys_down_edge.contains(&vk)
+            || (vk == 1 && (self.clicked || self.mouse_buttons_down_edge.contains(&1)))
+    }
+
+    fn raw_up_edge(&self, vk: u32) -> bool {
+        self.keys_up_edge.contains(&vk) || (vk == 1 && self.mouse_buttons_up_edge.contains(&1))
+    }
+
+    fn raw_push(&self, vk: u32, now: std::time::Instant) -> bool {
+        if self.raw_down_edge(vk) {
+            return true;
+        }
+        if !self.raw_down(vk) {
+            return false;
+        }
+        self.keys_pressed_at
+            .get(&vk)
+            .is_some_and(|pressed_at| now.duration_since(*pressed_at) >= PUSH_REPEAT_DELAY)
+    }
+
+    fn raw_bits(&self, vk: u32, now: std::time::Instant) -> u32 {
+        let mut bits = 0;
+        if self.raw_down(vk) {
+            bits |= OVERRIDE_IS_DOWN;
+        }
+        if self.raw_down_edge(vk) {
+            bits |= OVERRIDE_IS_DOWN_EDGE | OVERRIDE_IS_DECIDE;
+        }
+        if self.raw_up_edge(vk) {
+            bits |= OVERRIDE_IS_UP_EDGE;
+        }
+        if self.raw_push(vk, now) {
+            bits |= OVERRIDE_IS_PUSH;
+        }
+        bits
+    }
+
+    fn key_down(&self, vk: u32) -> bool {
+        match self.override_mask(vk) {
+            Some(mask) => mask & OVERRIDE_IS_DOWN != 0,
+            None => self.raw_down(vk),
+        }
+    }
+
+    fn key_down_edge(&self, vk: u32) -> bool {
+        match self.override_mask(vk) {
+            Some(mask) => mask & OVERRIDE_IS_DOWN_EDGE != 0,
+            None => self.raw_down_edge(vk),
+        }
+    }
+
+    fn key_up_edge(&self, vk: u32) -> bool {
+        match self.override_mask(vk) {
+            Some(mask) => mask & OVERRIDE_IS_UP_EDGE != 0,
+            None => self.raw_up_edge(vk),
+        }
+    }
+
+    /// isPush：按下瞬间 true → 0.5s 内 false → 0.5s 后持续 true。
+    fn push(&self, vk: u32, now: std::time::Instant) -> bool {
+        match self.override_mask(vk) {
+            Some(mask) => mask & OVERRIDE_IS_PUSH != 0,
+            None => self.raw_push(vk, now),
+        }
+    }
+
+    /// isDecide：只看该键自身的 DECIDE 位。键 1 的 raw DECIDE 来自鼠标左键
+    /// 按下边沿 / `feed_click`；Enter/Space 不再合并进键 1。
+    /// 覆盖存在时整组 bits 被替换——`overrideKey{key=1,status=0}` 使点击无效。
+    fn decide(&self, vk: u32) -> bool {
+        match self.override_mask(vk) {
+            Some(mask) => mask & OVERRIDE_IS_DECIDE != 0,
+            None => self.raw_down_edge(vk),
+        }
+    }
+
+    /// 冻结 onEnterFrame / overrideKey 之后的本帧有效输入。
+    /// Lua 查询仍走 query-time（上面的 key_down/decide/push），以便回调内先读
+    /// raw 再 overrideKey；指针和 keyconfig 只消费这份冻结视图。
+    pub(super) fn effective_frame(&self, now: std::time::Instant) -> EffectiveInputFrame {
+        let mut keys = BTreeMap::new();
+        for vk in self.candidate_keys() {
+            let bits = match self.override_mask(vk) {
+                Some(mask) => mask,
+                None => self.raw_bits(vk, now),
+            };
+            if bits != 0 {
+                keys.insert(vk, bits);
+            }
+        }
+        EffectiveInputFrame {
+            keys,
+            mouse_x: self.mouse_x,
+            mouse_y: self.mouse_y,
+        }
+    }
+
+    pub(super) fn has_raw_decide_or_down_edge(&self, vk: u32) -> bool {
+        self.raw_down_edge(vk)
+    }
+}
+
+impl EngineCallbacks for FfiCallbacks {
+    fn scoped_layer_query_enabled(&self) -> bool { true }
+    fn capture_memory_scene_after(
+        &self, pending: &[&Arc<[asb_interpreter::Event]>],
+    ) -> Result<Option<serde_json::Value>, String> {
+        let scene = self.layer_info.lock().unwrap().memory_scene(pending);
+        serde_json::to_value(scene).map(Some).map_err(|error| error.to_string())
+    }
+
+    fn debug(&self, _level: i32, data: &str, _raw: bool) {
+        crate::core_info!("{data}");
+    }
+
+    fn dump_memory_status(&self) {
+        crate::resource_ledger::art3m1s_resource_report();
+    }
+
+    fn enqueue_tag(&self, _tag: String, _params: HashMap<String, String>) {}
+    fn tag_notifications_enabled(&self) -> bool { false }
+    fn plain_var_fast_path_enabled(&self) -> bool { true }
+    fn deferred_bgm_recovery_enabled(&self) -> bool { true }
+    fn voice_recovery_snapshot(&self) -> Option<asb_interpreter::tags::var_handler::SoundInfoSnapshot> {
+        Some(super::media::sound_info_snapshot())
+    }
+    fn observe_immediate_tag(&self, tag: &str, params: &HashMap<String, String>) -> Option<String> {
+        super::text::observe_immediate_text(tag, params)
+    }
+    fn apply_immediate_backlog_layer(
+        &self, command: &asb_interpreter::event::BacklogLayerCommand,
+    ) -> Option<Vec<(String, asb_interpreter::variable::Value)>> {
+        super::text::apply_immediate_backlog_layer(command)
+    }
+    fn observe_immediate_page_break(&self, backlog: Option<i32>, annotation: &str) {
+        super::text::observe_immediate_page_break(backlog, annotation);
+    }
+    fn apply_immediate_unison(
+        &self, request: &asb_interpreter::event::UnisonRequest,
+    ) -> Option<Result<Option<String>, String>> {
+        Some(super::save_io::transfer_unison(request, &self.savepath))
+    }
+    fn set_event_handler(&self, _handlers: HashMap<String, String>) {}
+
+    fn get_script_status(&self) -> u8 {
+        self.script_status.load(Ordering::SeqCst)
+    }
+
+    fn is_key_down(&self, key_id: u32) -> bool {
+        self.input.lock().unwrap().key_down(key_id)
+    }
+
+    fn is_key_down_edge(&self, key_id: u32) -> bool {
+        self.input.lock().unwrap().key_down_edge(key_id)
+    }
+
+    fn is_key_up_edge(&self, key_id: u32) -> bool {
+        self.input.lock().unwrap().key_up_edge(key_id)
+    }
+
+    fn is_decide(&self) -> bool {
+        self.is_decide_key(1)
+    }
+
+    fn is_decide_key(&self, key_id: u32) -> bool {
+        self.input.lock().unwrap().decide(key_id)
+    }
+
+    fn is_push(&self, key_id: u32) -> bool {
+        self.input
+            .lock()
+            .unwrap()
+            .push(key_id, std::time::Instant::now())
+    }
+
+    fn get_mouse_point(&self) -> (i32, i32) {
+        let s = self.input.lock().unwrap();
+        (s.mouse_x, s.mouse_y)
+    }
+
+    fn get_touch_count(&self) -> u32 {
+        self.input.lock().unwrap().touch_count()
+    }
+
+    fn get_touch_point(&self, index: u32) -> (i32, i32) {
+        self.input.lock().unwrap().touch_point(index)
+    }
+
+    fn get_touch_points(&self) -> Vec<(u32, i32, i32)> {
+        self.input.lock().unwrap().touch_points()
+    }
+
+    fn is_file_exists(&self, path: &str) -> bool {
+        let resolved = magic_path::resolve_path(&self.magic_paths, path);
+        script_resource_exists(&resolved, &self.savepath, |p| ffi::query_asset_size(p).is_some())
+    }
+
+    fn file_write(&self, path: &str, data: &[u8]) -> asb_interpreter::Result<()> {
+        self.png_comments.lock().unwrap().clear();
+        let resolved = magic_path::resolve_path(&self.magic_paths, path);
+        let result=ffi::request_write(&resolved, data)
+            .map_err(|m| asb_interpreter::Error::IoError(std::io::Error::other(m)));
+        // Also reject a worker that began its read while the write was running.
+        self.png_comments.lock().unwrap().clear();
+        result
+    }
+
+    fn file_operation(&self, command: &str, params: HashMap<String, String>) {
+        self.png_comments.lock().unwrap().clear();
+        let _ = (command, params);
+    }
+
+    fn include(&self, _path: &str) {}
+    fn preload_hints_enabled(&self)->bool{cfg!(all(target_os="vita",feature="gxm-backend"))}
+    fn preload_emote_sources(&self,paths:&[String]){
+        #[cfg(all(target_os="vita",feature="gxm-backend"))]
+        {
+            let paths:Vec<_>=paths.iter().take(128).map(|p|magic_path::resolve_path(&self.magic_paths,p)).collect();
+            let recovered=self.emote.lock().unwrap().recovered_backend();
+            super::emote_source_cache::plan(&paths,self.png_comments.clone(),recovered);
+        }
+        #[cfg(not(all(target_os="vita",feature="gxm-backend")))]
+        let _=paths;
+    }
+    fn preload_chapter_masks(&self,chapter:&str,paths:&[String]){
+        #[cfg(all(target_os="vita",feature="gxm-backend"))]
+        {
+            let paths:Vec<_>=paths.iter().map(|p|magic_path::resolve_path(&self.magic_paths,p)).collect();
+            super::surface_loader::preload(&paths,super::surface_loader::Kind::Mask,Some(chapter),self.png_comments.clone());
+        }
+        #[cfg(not(all(target_os="vita",feature="gxm-backend")))]
+        let _=(chapter,paths);
+    }
+    fn preload_animation_frames(&self,pattern:&str,frames:&[String]){
+        #[cfg(all(target_os="vita",feature="gxm-backend"))]
+        {
+            if frames.is_empty(){return;}
+            let pattern=magic_path::resolve_path(&self.magic_paths,pattern).replace('\\',"/");
+            let parent=pattern.rsplit_once('/').map_or("",|(p,_)|p);
+            let paths:Vec<_>=frames.iter().map(|f|if parent.is_empty(){f.clone()}else{format!("{parent}/{f}")}).collect();
+            super::surface_loader::preload(&paths,super::surface_loader::Kind::Animation,None,self.png_comments.clone());
+        }
+        #[cfg(not(all(target_os="vita",feature="gxm-backend")))]
+        let _=(pattern,frames);
+    }
+
+    fn override_key(&self, from: u32, to: u32) {
+        // 旧签名回退路径：等价于显式指定 key + status。
+        self.override_key_status(Some(from), Some(to));
+    }
+
+    fn override_key_status(&self, key: Option<u32>, status: Option<u32>) {
+        let mut s = self.input.lock().unwrap();
+        match (key, status) {
+            // 指定键 + 位集合（含显式 0 = 该键所有查询无效化）。
+            (Some(key), Some(mask)) => {
+                s.key_overrides.insert(key, mask);
+            }
+            // status 省略 = 取消该键的覆盖。
+            (Some(key), None) => {
+                s.key_overrides.remove(&key);
+            }
+            // key 省略 = 覆盖所有键。
+            (None, Some(mask)) => {
+                s.override_all_keys = Some(mask);
+            }
+            // 两者都省略 = 取消全部覆盖。
+            (None, None) => {
+                s.key_overrides.clear();
+                s.override_all_keys = None;
+            }
+        }
+    }
+
+    fn set_flick_sensitivity(&self, sensitivity: f64) {
+        // setFlickSensitivity.txt：-1 禁用滑动；否则为触发滑动的像素位移阈值。
+        let mut s = self.input.lock().unwrap();
+        s.touch_control.flick_sensitivity = if sensitivity < 0.0 {
+            None
+        } else {
+            Some(sensitivity)
+        };
+    }
+
+    fn set_use_multi_touch(&self, mode: i64) {
+        // setUseMultiTouch.txt：-1 无限；否则处理至多 mode 个触摸点。
+        let mut s = self.input.lock().unwrap();
+        s.touch_control.multi_touch_limit = if mode < 0 { None } else { Some(mode as u32) };
+    }
+
+    fn set_use_touch_hold(&self, enabled: bool) {
+        // setUseTouchHold.txt：长按开关（自动模式下脚本可能每帧改写）。
+        self.input.lock().unwrap().touch_control.touch_hold_enabled = enabled;
+    }
+
+    fn get_script_block(&self) -> HashMap<String, String> {
+        HashMap::new()
+    }
+
+    fn get_script_stack(&self) -> Vec<HashMap<String, String>> {
+        vec![]
+    }
+
+    fn get_script_wait_reason(&self) -> u8 {
+        0
+    }
+
+    fn get_layer_info_after(
+        &self, id: &str, pending: &[&Arc<[asb_interpreter::Event]>],
+    ) -> Option<HashMap<String, String>> {
+        self.layer_info.lock().unwrap().get(id, pending, |file| {
+            super::layer_info::asset_dimensions(&self.magic_paths, file)
+        })
+    }
+
+    fn get_layer_info_all_after(
+        &self, pending: &[&Arc<[asb_interpreter::Event]>],
+    ) -> Vec<(String, HashMap<String, String>)> {
+        // get_layer_info.md：省略 id 的全图层枚举按 id 升序返回。
+        self.layer_info
+            .lock()
+            .unwrap()
+            .all(pending, |file| super::layer_info::asset_dimensions(&self.magic_paths, file))
+    }
+
+    fn get_font_list(&self, monospace: bool, vertical: bool) -> Vec<String> {
+        // 宿主（Flutter）经 art3m1s_register_font_query 回答可用字体族；
+        // 未注册时返回空列表（脚本读到"无可选字体"，退化安全）。
+        ffi::query_font_list(monospace, vertical)
+    }
+
+    fn get_window_state(&self) -> (bool, bool) {
+        // (全屏, 最小化)。宿主经 art3m1s_register_window_state_query 回答。
+        ffi::query_window_state()
+    }
+
+    fn write_clipboard(&self, text: &str) {
+        // e:writeClipboard → 经 ui_command 转发宿主（Flutter Clipboard.setData）。
+        ffi::write_clipboard(text);
+    }
+
+    fn call_shell_execute(&self, file: &str, params: HashMap<String, String>) -> i32 {
+        // e:callShellExecute → 经 ui_command 转发宿主执行（打开 URL/文件/应用）。
+        // 宿主异步执行，这里同步返回 0（成功受理）；失败与否由宿主自处理。
+        ffi::emit_ui_command(
+            "shell_execute",
+            serde_json::json!({ "file": file, "params": params }),
+        );
+        0
+    }
+
+    // ── surface 绑定族（bindSurface / unbindSurface / …）───────────────
+    //
+    // 语义：按路径的引用计数内存缓存（bindSurface.txt：同一路径多次 bind
+    // 需相同次数 unbind 才释放）。这里把文件字节预取进程内缓存；GPU 纹理
+    // 仍由 TextureProvider 按需上传（provider 不在本层可达范围）。
+    // Vita uses the CPU prefetch worker; other hosts retain synchronous binding.
+
+    fn bind_surface(&self, key: &str) {
+        #[cfg(all(target_os = "vita", feature = "gxm-backend"))]
+        { super::surface_loader::bind(&magic_path::resolve_path(&self.magic_paths, key), false,self.png_comments.clone()); return; }
+        #[cfg(not(all(target_os = "vita", feature = "gxm-backend")))]
+        {
+        let resolved = magic_path::resolve_path(&self.magic_paths, key);
+        let mut cache = surface_cache().lock().unwrap();
+        surface_cache_bind(&mut cache, &resolved, || {
+            // Match the texture provider's extension search, including the
+            // extensionless surface keys used by Artemis scripts.
+            crate::native_texture::candidates(&resolved).find_map(|p|ffi::request_asset(&p))
+        });
+        }
+    }
+
+    fn bind_surface_async(&self, key: &str) {
+        #[cfg(all(target_os = "vita", feature = "gxm-backend"))]
+        { super::surface_loader::bind(&magic_path::resolve_path(&self.magic_paths, key), true,self.png_comments.clone()); return; }
+        #[cfg(not(all(target_os = "vita", feature = "gxm-backend")))]
+        self.bind_surface(key);
+    }
+
+    fn unbind_surface(&self, key: &str) {
+        #[cfg(all(target_os = "vita", feature = "gxm-backend"))]
+        { super::surface_loader::unbind(&magic_path::resolve_path(&self.magic_paths, key)); return; }
+        #[cfg(not(all(target_os = "vita", feature = "gxm-backend")))]
+        {
+        let resolved = magic_path::resolve_path(&self.magic_paths, key);
+        let mut cache = surface_cache().lock().unwrap();
+        surface_cache_unbind(&mut cache, &resolved);
+        }
+    }
+
+    fn clear_surface_load_queue(&self) {
+        #[cfg(all(target_os = "vita", feature = "gxm-backend"))]
+        super::surface_loader::cancel();
+    }
+
+    fn is_loading_surface(&self) -> bool { self.is_loading_surface_path(None) }
+    fn is_loading_surface_path(&self, path: Option<&str>) -> bool {
+        #[cfg(all(target_os = "vita", feature = "gxm-backend"))]
+        {
+            let resolved = path.map(|p| magic_path::resolve_path(&self.magic_paths, p));
+            return super::surface_loader::loading(resolved.as_deref());
+        }
+        #[cfg(not(all(target_os = "vita", feature = "gxm-backend")))]
+        { let _ = path; false }
+    }
+
+    fn set_script_status(&self, status: u8) {
+        self.script_status.store(status, Ordering::SeqCst);
+        self.script_status_request.store(status as u16, Ordering::SeqCst);
+        if status == 0 {
+            self.debug_skip_active.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn set_magic_path(&self, name: &str, path: &str) {
+        let mut table = self.magic_paths.lock().unwrap();
+        if path.is_empty() {
+            // 文档（setMagicPath.txt）：路径为空字符串时解除分配。若照常插表，
+            // resolve 会得到 "/tail" 而非未注册时的 image/ 回退。
+            table.remove(name);
+        } else {
+            table.insert(name.to_string(), path.to_string());
+        }
+    }
+
+    fn debug_skip(&self, index: i64) {
+        if index > 0 {
+            crate::core_info!("[debug-skip] begin index={index}");
+            self.debug_skip_active.store(true, Ordering::SeqCst);
+            self.script_status.store(4, Ordering::SeqCst);
+            // Wake the stopped scenario while reporting fast-forward status.
+            // Treating this displayed 4 as setScriptStatus(4) deadlocks scene
+            // skipping behind its black input mask.
+            self.script_status_request.store(0, Ordering::SeqCst);
+        }
+    }
+    fn set_master_volume(&self, volume: f32) {
+        self.volumes
+            .lock()
+            .unwrap()
+            .insert("master".to_string(), volume);
+    }
+    fn set_bgm_volume(&self, volume: f32) {
+        self.volumes
+            .lock()
+            .unwrap()
+            .insert("bgm".to_string(), volume);
+    }
+    fn set_se_volume(&self, volume: f32) {
+        self.volumes
+            .lock()
+            .unwrap()
+            .insert("se".to_string(), volume);
+    }
+    fn set_voice_volume(&self, volume: f32) {
+        self.volumes
+            .lock()
+            .unwrap()
+            .insert("voice".to_string(), volume);
+    }
+
+    fn load_png_comments(&self, path: &str) -> Option<HashMap<String, String>> {
+        let resolved = magic_path::resolve_path(&self.magic_paths, path);
+        let cached={let mut cache=self.png_comments.lock().unwrap();
+            cache.get(&resolved).map(|value|(value,cache.hits,cache.prepared_hits))};
+        if let Some((value,hits,prepared_hits))=cached{
+            if hits<=16 || hits%64==0{crate::core_info!("[png-comments-cache] hits={} prepared_hits={} path={} read_bytes=0",hits,prepared_hits,resolved);}
+            return (!value.is_empty()).then_some(value);
+        }
+        let started = std::time::Instant::now();
+        let Some(size) = ffi::query_asset_size(&resolved) else {
+            if is_save_resource(&resolved, &self.savepath) {
+                return None;
+            }
+            // Older converted scripts check isFileExists(.png) before reading
+            // comments. A DDS alias must still expose their coordinate CSV.
+            let comments = super::png_comments::read_converted_comments(
+                &resolved, ffi::query_asset_size, |p, len| ffi::request_asset_range(p, 0, len),
+            )?;
+            self.png_comments.lock().unwrap().insert(resolved, comments.clone());
+            return Some(comments);
+        };
+        let mut bytes_read = 0usize;
+        let comments = super::png_comments::read_buffered_comments(size, |offset, len| {
+            let bytes = ffi::request_asset_range(&resolved, offset, len)?;
+            bytes_read += bytes.len();
+            Some(bytes)
+        })?;
+        self.png_comments.lock().unwrap().insert(resolved.clone(),comments.clone());
+        if started.elapsed().as_micros() >= 20000 {
+            crate::core_info!("[png-comments] path={} file_bytes={} read_bytes={} elapsed_us={}",
+                resolved, size, bytes_read, started.elapsed().as_micros());
+        }
+        if comments.is_empty() {
+            None
+        } else {
+            Some(comments)
+        }
+    }
+
+    fn emote_version(&self) -> asb_interpreter::Result<String> {
+        Ok(self.emote.lock().unwrap().version())
+    }
+
+    fn create_emote_layer(
+        &self,
+        id: &str,
+        files: &[String],
+        width: u32,
+        height: u32,
+    ) -> asb_interpreter::Result<bool> {
+        let mut loaded = Vec::with_capacity(files.len());
+        for file in files {
+            let resolved = magic_path::resolve_path(&self.magic_paths, file);
+            let bytes = super::emote_source_cache::read(&resolved).map_err(|message| {
+                asb_interpreter::Error::IoError(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    message,
+                ))
+            })?;
+            loaded.push((resolved, bytes));
+        }
+        let paths:Vec<_>=loaded.iter().map(|(p,_)|p.clone()).collect();
+        let result=self.emote
+            .lock()
+            .unwrap()
+            .create_layer_shared(id, loaded, width, height);
+        if result.is_err(){for path in paths{super::emote_source_cache::invalidate(&path);}}
+        result.map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn clone_emote_player(&self, id: &str, next: bool) -> asb_interpreter::Result<asb_interpreter::lua_engine::EmoteDetachedLayer> {
+        let detached = self.emote.lock().unwrap().clone_detached_player(id, next)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })?;
+        let state = Arc::downgrade(&self.emote);
+        Ok(asb_interpreter::lua_engine::EmoteDetachedLayer::new(detached, move |id| {
+            if let Some(state) = state.upgrade() {
+                state.lock().unwrap_or_else(|error| error.into_inner()).remove_detached_player(id);
+            }
+        }))
+    }
+
+    fn emote_reference_count(&self, id: &str, next: bool, add: bool) -> asb_interpreter::Result<u32> {
+        self.emote.lock().unwrap().player_reference_count(id, next, add)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn init_emote_core(&self, id: &str, next: bool) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().init_player_core(id, next)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn get_emote_layer(&self, id: &str, next: bool) -> Option<bool> {
+        self.emote.lock().unwrap().get_layer(id, next)
+    }
+
+    fn has_emote_layer(&self, id: &str, next: bool) -> bool {
+        self.emote.lock().unwrap().has_layer(id, next)
+    }
+
+    fn emote_contains(&self, id: &str, next: bool, label: &str, x: f32, y: f32) -> asb_interpreter::Result<bool> {
+        self.emote.lock().unwrap().contains(id, next, label, x, y)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn query_emote_player(&self, id: &str, next: bool,
+        query: asb_interpreter::lua_engine::EmotePlayerQuery,
+        args: asb_interpreter::lua_engine::EmoteQueryArgs<'_>,
+    ) -> asb_interpreter::Result<asb_interpreter::lua_engine::EmoteQueryResult> {
+        self.emote.lock().unwrap().query_player(id, next, query, args)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn control_emote_player(&self, id: &str, next: bool,
+        control: asb_interpreter::lua_engine::EmotePlayerControl,
+        label: &str, values: &[f32;4],
+    ) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().control_player(id, next, control, label, values)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn assign_emote_state(&self, id: &str, next: bool, source_id: &str, source_next: bool) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().assign_state(id, next, source_id, source_next)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_mesh_ratio(&self, id: &str, next: bool) -> asb_interpreter::Result<f32> {
+        self.emote.lock().unwrap().mesh_ratio(id, next)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_physics_scale(
+        &self, id: &str, next: bool, scale: asb_interpreter::lua_engine::EmotePhysicsScale,
+        value: Option<f32>,
+    ) -> asb_interpreter::Result<f32> {
+        self.emote.lock().unwrap().physics_scale(id, next, scale, value)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn set_emote_wind(&self, id: &str, next: bool, parameters: Option<[f32; 5]>) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().set_wind(id, next, parameters)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn set_emote_rotation(&self, id: &str, next: bool, radians: f32, frames: f32, easing: f32) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().set_rotation(id, next, radians, frames, easing)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_rotation(&self, id: &str, next: bool) -> asb_interpreter::Result<f32> {
+        self.emote.lock().unwrap().rotation(id, next)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_scale(&self, id: &str, next: bool) -> asb_interpreter::Result<f32> {
+        self.emote.lock().unwrap().scale(id, next)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_queuing(&self, id: &str, next: bool, value: Option<bool>) -> asb_interpreter::Result<bool> {
+        self.emote.lock().unwrap().queuing(id, next, value)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn set_emote_color(&self, id: &str, next: bool, rgba: u32, frames: f32, easing: f32) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().set_color(id, next, rgba, frames, easing)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_color(&self, id: &str, next: bool) -> asb_interpreter::Result<u32> {
+        self.emote.lock().unwrap().color(id, next)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_variable_labels(&self, id: &str, next: bool) -> asb_interpreter::Result<Vec<String>> {
+        self.emote.lock().unwrap().variable_labels(id, next)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+    fn emote_variable_diff(&self, id: &str, next: bool, key: &str, label: &str,
+        value: f32, frames: f32, easing: u32) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().variable_diff(id, next, key, label, value, frames, easing)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_variable(&self, id: &str, next: bool, label: &str) -> asb_interpreter::Result<f32> {
+        self.emote.lock().unwrap().variable(id, next, label)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_timeline_playing(&self, id: &str, next: bool, label: &str) -> asb_interpreter::Result<bool> {
+        self.emote.lock().unwrap().timeline_playing(id, next, label)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn emote_timeline_blend_ratio(&self, id: &str, next: bool, label: &str) -> asb_interpreter::Result<f32> {
+        self.emote.lock().unwrap().timeline_blend_ratio(id, next, label)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn set_emote_auto_progress(&self, id: &str, next: bool, enabled: bool) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().set_auto_progress(id, next, enabled)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn set_emote_round_robin(&self, id: &str, next: bool, period: u32, phase: u32) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().set_round_robin(id, next, period, phase)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn progress_emote_layer(&self, id: &str, next: bool, frames: f32) -> asb_interpreter::Result<()> {
+        self.emote.lock().unwrap().progress(id, next, frames)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+
+    fn command_emote_layer(
+        &self,
+        id: &str,
+        next: bool,
+        command: EmoteLayerCommand,
+    ) -> asb_interpreter::Result<()> {
+        self.emote
+            .lock()
+            .unwrap()
+            .command(id, next, command)
+            .map_err(|message| asb_interpreter::Error::RuntimeError { line: 0, message })
+    }
+}
+
+// ── surface 绑定缓存 ────────────────────────────────────────────────
+//
+// FfiCallbacks 的字段集合被 project.rs 的构造点固定，故缓存表用进程级
+// 静态量持有（单运行时进程模型下等价于运行时字段）。
+
+/// 单条 surface 绑定：引用计数 + 预取的文件字节（读取失败时为 None，
+/// 但计数语义照常生效）。
+pub(super) struct SurfaceEntry {
+    pub refs: usize,
+    /// Prefetched encoded bytes consumed by the texture source before disk IO.
+    pub bytes: Option<Vec<u8>>,
+}
+
+type SurfaceCache = HashMap<String, SurfaceEntry>;
+
+fn surface_cache() -> &'static std::sync::Mutex<SurfaceCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SurfaceCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub(super) fn clear_surface_cache() {
+    surface_cache().lock().unwrap().clear();
+}
+
+pub(super) fn prefetched_surface_bytes(path: &str) -> Option<Vec<u8>> {
+    let cache = surface_cache().lock().unwrap();
+    cache.get(path).and_then(|entry| entry.bytes.clone())
+        .or_else(|| cache.get(&format!("{path}.png")).and_then(|entry| entry.bytes.clone()))
+        .or_else(|| cache.get(&format!("{path}.jpg")).and_then(|entry| entry.bytes.clone()))
+        .or_else(|| cache.get(&format!("{path}.jpeg")).and_then(|entry| entry.bytes.clone()))
+        .or_else(|| cache.get(&format!("{path}.dds")).and_then(|entry| entry.bytes.clone()))
+        .or_else(|| cache.get(&format!("{path}.pvr")).and_then(|entry| entry.bytes.clone()))
+}
+
+/// bind：引用计数 +1；首次绑定时经 loader 预取字节。返回新的计数。
+pub(super) fn surface_cache_bind(
+    cache: &mut SurfaceCache,
+    path: &str,
+    loader: impl FnOnce() -> Option<Vec<u8>>,
+) -> usize {
+    if let Some(entry) = cache.get_mut(path) {
+        entry.refs += 1;
+        return entry.refs;
+    }
+    cache.insert(
+        path.to_string(),
+        SurfaceEntry {
+            refs: 1,
+            bytes: loader(),
+        },
+    );
+    1
+}
+
+/// unbind：引用计数 -1，归零时移除缓存。返回剩余计数（未绑定时 None）。
+pub(super) fn surface_cache_unbind(cache: &mut SurfaceCache, path: &str) -> Option<usize> {
+    let entry = cache.get_mut(path)?;
+    entry.refs = entry.refs.saturating_sub(1);
+    if entry.refs == 0 {
+        cache.remove(path);
+        Some(0)
+    } else {
+        Some(entry.refs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        InputSnapshot, OVERRIDE_IS_DECIDE, OVERRIDE_IS_DOWN, OVERRIDE_IS_DOWN_EDGE,
+        OVERRIDE_IS_PUSH, OVERRIDE_IS_UP_EDGE, TOUCH_PHASE_DOWN, TOUCH_PHASE_MOVE, TOUCH_PHASE_UP,
+        surface_cache_bind, surface_cache_unbind,
+    };
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn key_override_zero_masks_all_queries_for_one_frame() {
+        let mut input = InputSnapshot::default();
+        input.keys_down.insert(1);
+        input.keys_down_edge.insert(1);
+        input.clicked = true;
+        assert!(input.key_down(1));
+        assert!(input.decide(1));
+
+        // e:overrideKey{key=1, status=0}：该键所有查询无效化。
+        input.key_overrides.insert(1, 0);
+        assert!(!input.key_down(1));
+        assert!(!input.key_down_edge(1));
+        assert!(!input.decide(1));
+        assert!(!input.push(1, Instant::now()));
+
+        // 帧末清除后恢复物理状态。
+        input.clear_edges();
+        assert!(input.key_down(1));
+    }
+
+    #[test]
+    fn key_override_bits_map_to_individual_queries() {
+        let mut input = InputSnapshot::default();
+        input.key_overrides.insert(32, OVERRIDE_IS_DOWN);
+        assert!(input.key_down(32));
+        assert!(!input.key_down_edge(32));
+        assert!(!input.key_up_edge(32));
+        assert!(!input.decide(32));
+        assert!(!input.push(32, Instant::now()));
+
+        // 组合位（如 36 = isDown|isDecide）逐位生效。
+        input
+            .key_overrides
+            .insert(32, OVERRIDE_IS_DOWN | OVERRIDE_IS_DECIDE);
+        assert!(input.key_down(32));
+        assert!(input.decide(32));
+
+        input.key_overrides.insert(
+            32,
+            OVERRIDE_IS_PUSH | OVERRIDE_IS_DOWN_EDGE | OVERRIDE_IS_UP_EDGE,
+        );
+        assert!(input.push(32, Instant::now()));
+        assert!(input.key_down_edge(32));
+        assert!(input.key_up_edge(32));
+    }
+
+    #[test]
+    fn reset_all_releases_held_input_and_restores_touch_defaults() {
+        let mut input = InputSnapshot::default();
+        input.keys_down.insert(17);
+        input.mouse_buttons_down.insert(1);
+        input.keys_pressed_at.insert(17, Instant::now());
+        input.feed_touch(4, TOUCH_PHASE_DOWN, 10, 20);
+        input.touch_control.touch_hold_enabled = false;
+        input.reset_all();
+
+        assert!(input.keys_down.is_empty());
+        assert!(input.mouse_buttons_down.is_empty());
+        assert!(input.keys_pressed_at.is_empty());
+        assert!(input.touches.is_empty());
+        assert!(input.touch_control.touch_hold_enabled);
+    }
+
+    #[test]
+    fn omitted_key_override_applies_to_all_keys() {
+        let mut input = InputSnapshot::default();
+        input.keys_down.insert(13);
+        input.clicked = true;
+
+        // e:overrideKey{status=0}：全键无效化。
+        input.override_all_keys = Some(0);
+        assert!(!input.key_down(13));
+        assert!(!input.decide(1));
+
+        // 单键覆盖优先于全键覆盖。
+        input.key_overrides.insert(13, OVERRIDE_IS_DOWN);
+        assert!(input.key_down(13));
+    }
+
+    #[test]
+    fn key_override_status_32_freezes_dummy_decide_without_down_edge() {
+        let mut input = InputSnapshot::default();
+        input.key_overrides.insert(124, OVERRIDE_IS_DECIDE);
+        let frame = input.effective_frame(Instant::now());
+        assert_eq!(frame.bits(124), OVERRIDE_IS_DECIDE);
+        assert!(!frame.has(124, OVERRIDE_IS_DOWN_EDGE));
+        assert!(!frame.has(124, OVERRIDE_IS_PUSH));
+        assert!(!input.has_raw_decide_or_down_edge(124));
+        assert!(input.decide(124));
+
+        // 仅 isDown 位不是 DECIDE，也不会被当成物理边沿。
+        let mut input = InputSnapshot::default();
+        input.key_overrides.insert(124, OVERRIDE_IS_DOWN);
+        let frame = input.effective_frame(Instant::now());
+        assert!(frame.has(124, OVERRIDE_IS_DOWN));
+        assert!(!frame.has(124, OVERRIDE_IS_DECIDE));
+        assert!(!input.has_raw_decide_or_down_edge(124));
+    }
+
+    #[test]
+    fn push_repeats_after_half_a_second_of_holding() {
+        let t0 = Instant::now();
+        let mut input = InputSnapshot::default();
+
+        // 按下瞬间：edge 存在 → true。
+        input.keys_down.insert(7);
+        input.keys_down_edge.insert(7);
+        input.note_frame_for_push(t0);
+        assert!(input.push(7, t0));
+
+        // 0.5s 内（edge 已清）→ false。
+        input.keys_down_edge.clear();
+        assert!(!input.push(7, t0 + Duration::from_millis(200)));
+
+        // 0.5s 后持续 true。
+        assert!(input.push(7, t0 + Duration::from_millis(500)));
+        assert!(input.push(7, t0 + Duration::from_millis(900)));
+
+        // 松开后 false，且时间戳被清理。
+        input.keys_down.remove(&7);
+        input.note_frame_for_push(t0 + Duration::from_millis(1000));
+        assert!(!input.push(7, t0 + Duration::from_millis(1000)));
+        assert!(!input.keys_pressed_at.contains_key(&7));
+    }
+
+    #[test]
+    fn decide_uses_click_for_mouse_and_edge_for_keys() {
+        let mut input = InputSnapshot::default();
+        input.clicked = true;
+        input.keys_down_edge.insert(13);
+        assert!(input.decide(1));
+        assert!(input.decide(13));
+        // 键盘回车按下边沿存在时，键 32（空格）自身无边沿仍非确认。
+        assert!(!input.decide(99));
+    }
+
+    #[test]
+    fn decide_key1_only_uses_its_own_bits() {
+        let mut input = InputSnapshot::default();
+        assert!(!input.decide(1));
+
+        // Enter 只构成键 13 的 DECIDE，不再合并进键 1。
+        input.keys_down_edge.insert(13);
+        assert!(!input.decide(1));
+        assert!(input.decide(13));
+
+        // Space 只构成键 32 的 DECIDE，默认隐藏而不是前进。
+        let mut input = InputSnapshot::default();
+        input.keys_down_edge.insert(32);
+        assert!(!input.decide(1));
+        assert!(input.decide(32));
+
+        // 鼠标点击 / feed_click 仍是键 1 的 DECIDE。
+        let mut input = InputSnapshot::default();
+        input.clicked = true;
+        assert!(input.decide(1));
+
+        // overrideKey{key=1,status=0} 只屏蔽键 1，不影响 Enter。
+        let mut input = InputSnapshot::default();
+        input.clicked = true;
+        input.keys_down_edge.insert(13);
+        input.key_overrides.insert(1, 0);
+        assert!(!input.decide(1));
+        assert!(input.decide(13));
+    }
+
+    #[test]
+    fn physical_key1_bits_distinguish_click_hold_and_feed_click() {
+        let now = Instant::now();
+
+        // feed_click / clicked：一次性 PUSH|DOWN_EDGE|DECIDE，没有 DOWN。
+        let mut input = InputSnapshot::default();
+        input.clicked = true;
+        let frame = input.effective_frame(now);
+        assert_eq!(
+            frame.bits(1),
+            OVERRIDE_IS_PUSH | OVERRIDE_IS_DOWN_EDGE | OVERRIDE_IS_DECIDE
+        );
+        assert!(!frame.has(1, OVERRIDE_IS_DOWN));
+        assert!(input.has_raw_decide_or_down_edge(1));
+
+        // 鼠标按下边沿：DOWN 与边沿位同时存在。
+        let mut input = InputSnapshot::default();
+        input.mouse_buttons_down.insert(1);
+        input.mouse_buttons_down_edge.insert(1);
+        input.keys_down.insert(1);
+        input.keys_down_edge.insert(1);
+        let frame = input.effective_frame(now);
+        assert_eq!(
+            frame.bits(1),
+            OVERRIDE_IS_DOWN | OVERRIDE_IS_DOWN_EDGE | OVERRIDE_IS_DECIDE | OVERRIDE_IS_PUSH
+        );
+
+        // 按住鼠标、边沿已清：只剩 DOWN。
+        input.mouse_buttons_down_edge.clear();
+        input.keys_down_edge.clear();
+        input.clicked = false;
+        let frame = input.effective_frame(now);
+        assert_eq!(frame.bits(1), OVERRIDE_IS_DOWN);
+        assert!(!input.has_raw_decide_or_down_edge(1));
+    }
+
+    #[test]
+    fn override_status_zero_masks_effective_frame_and_clears_after_one_tick() {
+        let mut input = InputSnapshot::default();
+        input.clicked = true;
+        input.keys_down_edge.insert(13);
+        input.key_overrides.insert(124, OVERRIDE_IS_DECIDE);
+        input.override_all_keys = Some(0);
+        let frame = input.effective_frame(Instant::now());
+        // 全键 status=0 屏蔽 raw 键；单键覆盖优先，dummy 124 仍是 DECIDE。
+        assert_eq!(frame.bits(1), 0);
+        assert_eq!(frame.bits(13), 0);
+        assert_eq!(frame.bits(124), OVERRIDE_IS_DECIDE);
+        assert!(!input.decide(1));
+        assert!(!input.decide(13));
+        assert!(input.decide(124));
+
+        // 帧末清边沿也清掉 override，下一帧 dummy decide 不能残留。
+        input.clear_edges();
+        let frame = input.effective_frame(Instant::now());
+        assert!(frame.keys.is_empty());
+        assert!(!input.decide(124));
+    }
+
+    #[test]
+    fn touch_feed_tracks_points_and_counts() {
+        let mut input = InputSnapshot::default();
+        assert_eq!(input.touch_count(), 0);
+        assert_eq!(input.touch_point(0), (0, 0));
+
+        // 两根手指按下，按 id 升序枚举。
+        input.feed_touch(10, TOUCH_PHASE_DOWN, 100, 200);
+        input.feed_touch(3, TOUCH_PHASE_DOWN, 40, 50);
+        assert_eq!(input.touch_count(), 2);
+        assert_eq!(input.touch_point(0), (40, 50)); // id=3
+        assert_eq!(input.touch_point(1), (100, 200)); // id=10
+        assert_eq!(input.touch_point(2), (0, 0)); // 越界
+
+        // move 更新位置。
+        input.feed_touch(3, TOUCH_PHASE_MOVE, 45, 55);
+        assert_eq!(input.touch_point(0), (45, 55));
+
+        // up 标记后本帧仍可枚举，帧末 clear_edges 移除。
+        input.feed_touch(3, TOUCH_PHASE_UP, 46, 56);
+        assert_eq!(input.touch_count(), 2);
+        input.clear_edges();
+        assert_eq!(input.touch_count(), 1);
+        assert_eq!(input.touch_point(0), (100, 200)); // 仅剩 id=10
+    }
+
+    #[test]
+    fn multi_touch_limit_truncates_extra_fingers() {
+        let mut input = InputSnapshot::default();
+        // setUseMultiTouch(2)：只处理 2 根手指。
+        input.touch_control.multi_touch_limit = Some(2);
+        input.feed_touch(1, TOUCH_PHASE_DOWN, 0, 0);
+        input.feed_touch(2, TOUCH_PHASE_DOWN, 1, 1);
+        input.feed_touch(3, TOUCH_PHASE_DOWN, 2, 2); // 超上限，忽略
+        assert_eq!(input.touch_count(), 2);
+        assert_eq!(input.touch_point(2), (0, 0)); // 第三根未入表
+
+        // 同 id 重复 down 不占新配额（视为位置更新）。
+        input.feed_touch(1, TOUCH_PHASE_DOWN, 9, 9);
+        assert_eq!(input.touch_count(), 2);
+        assert_eq!(input.touch_point(0), (9, 9));
+
+        // 无限模式（-1 → None）不截断。
+        let mut input = InputSnapshot::default();
+        input.touch_control.multi_touch_limit = None;
+        for id in 0..5 {
+            input.feed_touch(id, TOUCH_PHASE_DOWN, 0, 0);
+        }
+        assert_eq!(input.touch_count(), 5);
+    }
+
+    #[test]
+    fn flick_detected_when_up_displacement_exceeds_threshold() {
+        let mut input = InputSnapshot::default();
+        input.touch_control.flick_sensitivity = Some(30.0);
+
+        // 位移不足阈值 → 无 flick。
+        input.feed_touch(1, TOUCH_PHASE_DOWN, 0, 0);
+        input.feed_touch(1, TOUCH_PHASE_MOVE, 10, 10);
+        input.feed_touch(1, TOUCH_PHASE_UP, 10, 10); // 距离约 14.1 < 30
+        assert_eq!(input.flick_edge, None);
+        input.clear_edges();
+
+        // 位移超过阈值 → flick，向量为总位移。
+        input.feed_touch(2, TOUCH_PHASE_DOWN, 0, 0);
+        input.feed_touch(2, TOUCH_PHASE_MOVE, 40, 0);
+        input.feed_touch(2, TOUCH_PHASE_UP, 40, 0); // 距离 40 >= 30
+        assert_eq!(input.flick_edge, Some((40, 0)));
+        // flick 是本帧边沿，帧末清除。
+        input.clear_edges();
+        assert_eq!(input.flick_edge, None);
+
+        // 禁用滑动（-1 → None）时永不触发 flick。
+        let mut input = InputSnapshot::default();
+        input.touch_control.flick_sensitivity = None;
+        input.feed_touch(1, TOUCH_PHASE_DOWN, 0, 0);
+        input.feed_touch(1, TOUCH_PHASE_UP, 999, 999);
+        assert_eq!(input.flick_edge, None);
+    }
+
+    #[test]
+    fn surface_cache_refcount_semantics() {
+        let mut cache = HashMap::new();
+
+        // 同一路径 bind 两次只加载一次，需要 unbind 两次才真正释放。
+        assert_eq!(
+            surface_cache_bind(&mut cache, "image/a", || Some(vec![1])),
+            1
+        );
+        assert_eq!(
+            surface_cache_bind(&mut cache, "image/a", || panic!("不应重复加载")),
+            2
+        );
+        assert_eq!(cache["image/a"].bytes.as_deref(), Some(&[1u8][..]));
+
+        assert_eq!(surface_cache_unbind(&mut cache, "image/a"), Some(1));
+        assert!(cache.contains_key("image/a"));
+        assert_eq!(surface_cache_unbind(&mut cache, "image/a"), Some(0));
+        assert!(!cache.contains_key("image/a"));
+
+        // 未绑定路径的 unbind 是空操作。
+        assert_eq!(surface_cache_unbind(&mut cache, "image/a"), None);
+    }
+
+    #[test]
+    fn prefetched_texture_bytes_survive_until_last_unbind() {
+        let path = "__test_prefetched_texture__/bg.png";
+        {
+            let mut cache = super::surface_cache().lock().unwrap();
+            surface_cache_bind(&mut cache, path, || Some(vec![9, 8, 7]));
+            surface_cache_bind(&mut cache, path, || panic!("duplicate IO"));
+        }
+        assert_eq!(super::prefetched_surface_bytes("__test_prefetched_texture__/bg"), Some(vec![9,8,7]));
+        {
+            let mut cache=super::surface_cache().lock().unwrap();
+            assert_eq!(surface_cache_unbind(&mut cache,path),Some(1));
+        }
+        assert_eq!(super::prefetched_surface_bytes(path),Some(vec![9,8,7]));
+        {
+            let mut cache=super::surface_cache().lock().unwrap();
+            assert_eq!(surface_cache_unbind(&mut cache,path),Some(0));
+        }
+        assert_eq!(super::prefetched_surface_bytes(path),None);
+    }
+
+    #[test]
+    fn set_magic_path_empty_string_unbinds_the_prefix() {
+        use super::FfiCallbacks;
+        use crate::runtime::magic_path;
+        use asb_interpreter::lua_engine::EngineCallbacks;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+
+        let magic_paths: Arc<magic_path::MagicPathTable> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let callbacks = FfiCallbacks {
+            input: Arc::new(std::sync::Mutex::new(InputSnapshot::default())),
+            magic_paths: Arc::clone(&magic_paths),
+            layer_info: Arc::new(std::sync::Mutex::new(Default::default())),
+            png_comments: Default::default(),
+            savepath: "save".into(),
+            volumes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            debug_skip_active: Arc::new(AtomicBool::new(false)),
+            script_status: Arc::new(AtomicU8::new(0)),
+            script_status_request: Arc::new(std::sync::atomic::AtomicU16::new(crate::runtime::NO_SCRIPT_STATUS_REQUEST)),
+            emote: Arc::new(std::sync::Mutex::new(
+                crate::runtime::emote::EmoteState::default(),
+            )),
+        };
+
+        callbacks.set_magic_path("bg", "background");
+        assert_eq!(
+            magic_path::resolve_path(&magic_paths, ":bg/title"),
+            "background/title"
+        );
+
+        // setMagicPath.txt：路径空串 = 解除分配，解析回退到 image/ 约定。
+        callbacks.set_magic_path("bg", "");
+        assert_eq!(
+            magic_path::resolve_path(&magic_paths, ":bg/title"),
+            "image/bg/title"
+        );
+    }
+
+    /// 构造一个仅关注 input 快照的 FfiCallbacks（其余字段用空占位）。
+    fn callbacks_with_input(
+        input: std::sync::Arc<std::sync::Mutex<InputSnapshot>>,
+    ) -> super::FfiCallbacks {
+        use super::FfiCallbacks;
+        use crate::runtime::magic_path;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+
+        FfiCallbacks {
+            input,
+            magic_paths: Arc::new(std::sync::Mutex::new(HashMap::new()))
+                as Arc<magic_path::MagicPathTable>,
+            layer_info: Arc::new(std::sync::Mutex::new(Default::default())),
+            png_comments: Default::default(),
+            savepath: "save".into(),
+            volumes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            debug_skip_active: Arc::new(AtomicBool::new(false)),
+            script_status: Arc::new(AtomicU8::new(0)),
+            script_status_request: Arc::new(std::sync::atomic::AtomicU16::new(crate::runtime::NO_SCRIPT_STATUS_REQUEST)),
+            emote: Arc::new(std::sync::Mutex::new(
+                crate::runtime::emote::EmoteState::default(),
+            )),
+        }
+    }
+
+    #[test]
+    fn touch_callbacks_read_snapshot_and_controls_write_snapshot() {
+        use asb_interpreter::lua_engine::EngineCallbacks;
+        use std::sync::Arc;
+
+        let input = Arc::new(std::sync::Mutex::new(InputSnapshot::default()));
+        let callbacks = callbacks_with_input(Arc::clone(&input));
+
+        // 控制态：setUseMultiTouch / setUseTouchHold / setFlickSensitivity 落进快照。
+        callbacks.set_use_multi_touch(1);
+        callbacks.set_use_touch_hold(false);
+        callbacks.set_flick_sensitivity(25.0);
+        {
+            let s = input.lock().unwrap();
+            assert_eq!(s.touch_control.multi_touch_limit, Some(1));
+            assert!(!s.touch_control.touch_hold_enabled);
+            assert_eq!(s.touch_control.flick_sensitivity, Some(25.0));
+        }
+        // -1：无限多点 / 禁用滑动。
+        callbacks.set_use_multi_touch(-1);
+        callbacks.set_flick_sensitivity(-1.0);
+        {
+            let s = input.lock().unwrap();
+            assert_eq!(s.touch_control.multi_touch_limit, None);
+            assert_eq!(s.touch_control.flick_sensitivity, None);
+        }
+
+        // getTouchCount / getTouchPoint 读快照真实触摸数据（受上限 1 约束前先设无限）。
+        input
+            .lock()
+            .unwrap()
+            .feed_touch(7, TOUCH_PHASE_DOWN, 320, 240);
+        assert_eq!(callbacks.get_touch_count(), 1);
+        assert_eq!(callbacks.get_touch_point(0), (320, 240));
+        assert_eq!(callbacks.get_touch_point(1), (0, 0));
+    }
+
+    #[test]
+    fn png_comment_callback_uses_resolved_key_and_invalidates_on_write(){
+        use asb_interpreter::lua_engine::EngineCallbacks;
+        let callbacks=callbacks_with_input(Default::default());
+        callbacks.png_comments.lock().unwrap().insert("image/fg/test.png".into(),HashMap::from([("position".into(),"12,34".into())]));
+        assert_eq!(callbacks.load_png_comments(":fg/test.png").unwrap()["position"],"12,34");
+        assert_eq!(callbacks.png_comments.lock().unwrap().hits,1);
+        callbacks.png_comments.lock().unwrap().insert("image/fg/empty.png".into(),HashMap::new());
+        assert!(callbacks.load_png_comments(":fg/empty.png").is_none());
+        assert_eq!(callbacks.png_comments.lock().unwrap().hits,2);
+        // Invalid C path guarantees no host I/O; even failed writes invalidate.
+        let _=callbacks.file_write("bad\0path",b"changed");
+        assert!(callbacks.png_comments.lock().unwrap().get("image/fg/test.png").is_none());
+    }
+
+    #[test]
+    fn script_existence_checks_accept_only_game_texture_replacements() {
+        let mut queried = Vec::new();
+        let mut exists = |path: &str| {
+            queried.push(path.to_owned());
+            matches!(path, "fg/body.png" | "fg/eye.dds" | "fg/mouth.pvr" | "save/slot.dds")
+        };
+
+        assert!(super::script_resource_exists("fg/body.png", "save", &mut exists));
+        assert!(super::script_resource_exists("fg/eye.PNG", "save", &mut exists));
+        assert!(super::script_resource_exists("fg/mouth.jpeg", "save", &mut exists));
+        assert!(!super::script_resource_exists("fg/eye.csv", "save", &mut exists));
+        assert!(!super::script_resource_exists(r"save\slot.png", "save", &mut exists));
+        assert_eq!(queried, [
+            "fg/body.png", "fg/eye.PNG", "fg/eye.dds", "fg/mouth.jpeg",
+            "fg/mouth.dds", "fg/mouth.pvr", "fg/eye.csv", r"save\slot.png",
+        ]);
+    }
+    #[test]
+    fn png_comment_callback_consumes_worker_preparation_without_host_io(){
+        use asb_interpreter::lua_engine::EngineCallbacks;
+        let callbacks=callbacks_with_input(Default::default());
+        let path="image/fg/prepared.png";
+        let mut bytes=b"\x89PNG\r\n\x1a\n".to_vec();let text=b"position\0-12,34";
+        bytes.extend_from_slice(&(text.len() as u32).to_be_bytes());bytes.extend_from_slice(b"tEXt");bytes.extend_from_slice(text);bytes.extend_from_slice(&[0;4]);
+        let epoch=super::super::png_comments::prepare_epoch(&callbacks.png_comments,path).unwrap();
+        super::super::png_comments::prepare_loaded(&callbacks.png_comments,path,&bytes,epoch,&||false);
+        assert_eq!(callbacks.load_png_comments(":fg/prepared.png").unwrap()["position"],"-12,34");
+        assert_eq!(callbacks.png_comments.lock().unwrap().prepared_hits,1);
+        callbacks.file_operation("unused",HashMap::new());
+        super::super::png_comments::prepare_loaded(&callbacks.png_comments,path,&bytes,epoch,&||false);
+        assert!(callbacks.png_comments.lock().unwrap().get(path).is_none());
+    }
+}
